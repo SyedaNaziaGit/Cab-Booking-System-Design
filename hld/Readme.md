@@ -18,7 +18,7 @@ To deliver a robust service,
 
 ## 2. Capacity Estimation
 #### Assumptions:
-- Number of  Active Users on application  = 5 Millionon
+- Number of  Active Users on application  = 5 Million
 - Number of Drivers  = 200,000  
 - Average number of Rides Daily = 1 Million
 - Average number of Actions performed by one user  = 5
@@ -26,9 +26,15 @@ To deliver a robust service,
 - Number of  requests per second our system  = 5*10^6  / (24 * 60 *60) = approx 58 requests per second
 #### Storage Estimation
 - Storage on every message on average = 500 bytes
-- Storage Space Required Everyday = 58 * 500 = 2.32 GB 
+- Storage Space Required Everyday = 58 * 500 = 2.32 GB
+- The numbers above cover rider actions only.
+- Drivers also send their location every 4 seconds. With 200,000 drivers, that is 200,000 / 4 = 50,000 location updates per second.
+- At about 100 bytes per update, that is roughly 5 MB per second, or about 430 GB a day if every driver were online all day.
+-  [ In practice fewer are online and old locations are not all kept, so real storage is lower.
+-  The location stream, not the booking requests, is the heaviest load on the system.
+-  Peak traffic can be 2 to 3 times the average, so we plan for that.]
 
-## Uber Low Level System Design
+## Architecture Evolution (Monolith to SOA)
 We are all familiar with Uber and its ride-hailing services. A user can request a ride through the application, and within minutes, a nearby driver arrives to take them to their destination.
 
 In its early days, Uber was built using a **Monolithic** architecture. The system consisted of a single backend service, a frontend service, and one centralized database. Python and its frameworks were used for development, with SQLAlchemy serving as the ORM layer for database interactions.
@@ -49,6 +55,8 @@ By separating these responsibilities into dedicated services, Uber can independe
 
 <img width="1344" height="768" alt="HLDimage1" src="https://github.com/user-attachments/assets/6097762a-8152-4a37-b1aa-4515b333b98d" />
 
+**This design is based on Uber's publicly shared architecture.**
+
 ### Brief OverView 
 The cab booking system can be viewed as a dynamic interaction between supply and demand, where the platform continuously balances rider requests with available drivers in real time. Uber’s Dispatch System acts as a real-time marketplace that intelligently matches riders to nearby cabs, ensuring efficient allocation of resources. At the core of this system lies **DISCO (Dispatch Optimization System)**, which operates primarily on geospatial and location-based data. It leverages Google’s S2 library, a powerful tool that models the Earth’s surface as a sphere and divides it into small, hierarchical cells—each roughly 1 km in size. These cells, when combined, form a complete digital map, and every cell is assigned a unique identifier. This structure allows Uber to efficiently distribute and store location data across a distributed system. Using these unique cell IDs, the platform can quickly locate and retrieve specific data from the relevant server. Additionally, **consistent hashing** based on cell identifiers ensures balanced data distribution and quick access, while the S2 library enables precise geographical coverage and mapping for any given region or trip.
 
@@ -58,9 +66,11 @@ Every four seconds, each cab continuously transmits its live location data to **
 
 Given that thousands of cabs are operating in a city, this results in a massive stream of location updates being ingested by Kafka every few seconds. Kafka acts as a **High-Throughput Buffer**, allowing other components to consume this continuous flow of data efficiently — one consumer being the database for persistence, and another being DISCO, which uses the live data to optimize rider-driver matching.
 
+Every driver app sends its location every 4 seconds to a Kafka REST API, through a Web Application Firewall and a load balancer. Kafka is used because it can absorb this huge, continuous stream and lets several consumers read it independently. One consumer writes the data to the database for storage, and another feeds the dispatch system (DISCO) so it always has an up-to-date view of available drivers. If the database or dispatch is briefly slow, Kafka holds the messages, so no location updates are lost.
+
 To enable seamless two-way communication between apps and servers, Uber relies on **WebSockets**, which maintain a persistent, asynchronous connection between the client (cab app or user app) and the backend. This ensures that updates — such as cab movements, ETA changes, or new ride requests — can be instantly pushed without needing repeated HTTP requests. WebSockets, along with the **Node.js** framework, form the foundation of Uber’s event-driven, non-blocking architecture — ideal for handling high-frequency, asynchronous communication at scale.
 
-The **DISCO (Dispatch Optimization Component)** itself is built using Node.js, leveraging its asynchronous and event-driven capabilities to handle real-time events efficiently. To serve users across multiple regions (region1, region2, region3, etc.), DISCO employs consistent hashing, which distributes workloads evenly across servers arranged in a **Ring structure**. This ensures scalability and fault tolerance — when a new server is added or removed, the load automatically redistributes with minimal disruption. DISCO also utilizes **RPC (Remote Procedure Calls)** for inter-server communication within the ring and implements the **SWIM (gossip) protocol**, allowing each server to be aware of others’ responsibilities and states. This decentralized awareness enables smooth scaling and quick recovery — if one server fails or a new one joins, others automatically adjust, ensuring Uber’s dispatch system remains highly available, resilient, and efficient.
+The **DISCO (Dispatch Optimization Component)** itself is built using Node.js, leveraging its asynchronous and event-driven capabilities to handle real-time events efficiently. To serve users across multiple regions (region1, region2, region3, etc.), DISCO employs consistent hashing, which distributes workloads evenly across servers arranged in a **Ring structure**(RING POP). This ensures scalability and fault tolerance — when a new server is added or removed, the load automatically redistributes with minimal disruption. DISCO also utilizes **RPC (Remote Procedure Calls)** for inter-server communication within the ring and implements the **SWIM (gossip) protocol**, allowing each server to be aware of others’ responsibilities and states. This decentralized awareness enables smooth scaling and quick recovery — if one server fails or a new one joins, others automatically adjust, ensuring Uber’s dispatch system remains highly available, resilient, and efficient.
 
 ### Working
 When a user requests a ride in real time, the process begins seamlessly through Uber’s highly distributed architecture. As soon as the user initiates the request in the app, it is sent via a **WebSocket connection** , which ensures instant, bi-directional communication with the server. The request first reaches the Demand Service within DISCO (Dispatch Optimization System). The **Demand Service** interprets the user’s ride preferences—such as vehicle type (Mini, SUV, Pool, or full cab) and seating requirements—and then forwards these specifications to the **Supply Service**, which manages the available driver network.
@@ -75,7 +85,17 @@ The **Supply Service** plays a crucial role in connecting available drivers to m
 
 Uber’s **geospatial design** is powered by the **Google S2 library**, which divides the Earth’s surface into small, hierarchical cells. This enables the platform to efficiently locate cabs near a user’s pickup point by referencing specific cell IDs rather than scanning large map areas. For route and ETA calculations, Uber initially relied on Mapbox and later integrated Google’s **mapping APIs**, which provide precise distance, traffic, and travel time estimates between pickup and destination points.
 
+**How locations are updated.**
+
+When a location update arrives, the dispatch server converts the coordinates into an S2 cell ID. If the driver has moved into a new cell, the server removes the driver from the old cell's list and adds them to the new one. So each cell always holds the current list of drivers in that area.
+
+**How the radius search works.**
+
+To find drivers near a rider, the system takes the pickup location, selects all S2 cells inside a 2 to 3 km circle, and reads the driver lists for those cells. It then computes the ETA for each driver using road routes, and sorts by the shortest. If no driver is found, the radius is widened by adding neighbouring cells, using calls between servers on the ring.
+
 To enhance the user experience further, Uber also identifies preferred **access points—locations** that riders frequently use to begin or end trips, such as entry or exit gates in large campuses, malls, or airports. By learning from repeated booking patterns, the system automatically suggests these access points for smoother pickups. The **ETA (Estimated Time of Arrival)** is calculated by drawing a circular zone around the pickup area, analyzing nearby drivers’ routes through real road networks, and factoring in travel time, traffic conditions, and cost. This combination of geospatial intelligence, load balancing, and predictive learning ensures Uber delivers accurate, efficient, and scalable real-time ride-matching worldwide.
+
+For fast lookups, the latest location of each driver is kept in memory, for example in Redis with geospatial indexing, so finding nearby drivers does not need a database query.
 
 ## Database Scaling
 In its early days, Uber relied on **PostgreSQL**, a traditional relational database, to store critical information such as GPS coordinates and ride details. While this setup worked initially, the system eventually faced scalability challenges due to the massive increase in data volume and the need for high-frequency updates—such as receiving location data from every cab every four seconds. To overcome these limitations, Uber transitioned to a **NoSQL database** architecture built on top of MySQL, designed to be **schemaless, horizontally scalable**, and capable of handling distributed data efficiently across multiple regions.
